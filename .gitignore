@@ -1,0 +1,19 @@
+# Training outputs
+checkpoints/
+outputs/
+
+# Compiled cache
+unsloth_compiled_cache/
+__pycache__/
+*.pyc
+
+# Logs and reports
+*log.txt
+report*.md
+
+# Model and dataset symlinks/directories
+models
+datasets
+
+# Claude Code
+.claude/

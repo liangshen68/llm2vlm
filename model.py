@@ -66,12 +66,10 @@ def dequantize_mxfp4(blocks: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
 def _load_gptoss_dequantized(model_path: str, device_map="auto") -> AutoModelForCausalLM:
     """Load GPT-OSS-20B with MXFP4 expert weights dequantized to bf16.
 
-    The MXFP4 triton kernels are incompatible with ROCm, so we:
-    1. Load model structure without MXFP4 quantization (creates empty expert weights)
-    2. Manually dequantize MXFP4 blocks+scales from safetensors
-    3. Assign dequantized weights to the standard model
+    The MXFP4 triton kernels don't support autograd backward pass, so we
+    dequantize to bf16 for training (gradient flow through expert MLPs).
     """
-    print("  Loading GPT-OSS-20B with MXFP4->bf16 dequantization for ROCm...")
+    print("  Loading GPT-OSS-20B with MXFP4->bf16 dequantization...")
 
     # Load config without quantization
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
@@ -87,14 +85,6 @@ def _load_gptoss_dequantized(model_path: str, device_map="auto") -> AutoModelFor
     st_files = sorted(glob.glob(os.path.join(model_path, "model-*.safetensors")))
     if not st_files:
         st_files = sorted(glob.glob(os.path.join(model_path, "model.safetensors")))
-
-    # Load weight map if available
-    index_path = os.path.join(model_path, "model.safetensors.index.json")
-    if os.path.exists(index_path):
-        with open(index_path) as f:
-            weight_map = json.load(f)["weight_map"]
-    else:
-        weight_map = None
 
     # Pre-load all blocks and scales from all safetensors files
     all_tensors = {}
@@ -124,7 +114,6 @@ def _load_gptoss_dequantized(model_path: str, device_map="auto") -> AutoModelFor
             # MXFP4 stores as [E, out, in] but model expects [E, in, out]
             dense = dense.transpose(-1, -2).contiguous()
 
-            # The model state dict key is just base_name (e.g. model.layers.0.mlp.experts.gate_up_proj)
             if base_name in state_dict:
                 state_dict[base_name] = dense
                 loaded_keys.add(base_name)
@@ -281,7 +270,6 @@ class LLM2VLM(nn.Module):
         if config.use_qlora:
             # QLoRA: load dequantized then re-quantize with bitsandbytes NF4
             base_model = _load_gptoss_dequantized(config.llm_model, device_map="cpu")
-            # Re-quantize with bitsandbytes
             from transformers import AutoModelForCausalLM as _Auto
             bnb_config = BitsAndBytesConfig(
                 load_in_4bit=True,
@@ -289,11 +277,9 @@ class LLM2VLM(nn.Module):
                 bnb_4bit_use_double_quant=True,
                 bnb_4bit_quant_type="nf4",
             )
-            # Save temp dequantized weights, reload with bnb
             import tempfile
             with tempfile.TemporaryDirectory() as tmp:
                 base_model.save_pretrained(tmp, safe_serialization=True)
-                # Remove quantization from saved config
                 cfg_path = os.path.join(tmp, "config.json")
                 with open(cfg_path) as f:
                     cfg = json.load(f)
@@ -412,6 +398,10 @@ class LLM2VLM(nn.Module):
         inputs_embeds = embed_layer(input_ids)
         inputs_embeds = self._inject_vision(inputs_embeds, pixel_values, image_token_mask)
 
+        # Stop at <|end|> (end-of-turn) or <|return|> (end-of-generation)
+        end_token_id = self.tokenizer.convert_tokens_to_ids("<|end|>")
+        stop_ids = [self.tokenizer.eos_token_id, end_token_id]
+
         return self.llm.generate(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
@@ -420,7 +410,7 @@ class LLM2VLM(nn.Module):
             top_p=top_p,
             do_sample=do_sample,
             pad_token_id=self.tokenizer.pad_token_id,
-            eos_token_id=self.tokenizer.eos_token_id,
+            eos_token_id=stop_ids,
         )
 
     def save_trainable(self, save_dir: str):

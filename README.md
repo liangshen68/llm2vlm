@@ -2,7 +2,7 @@
 
 A complete system for turning a large language model into a vision-language model (VLM) by adding a frozen vision encoder, a trainable MLP projector, and LoRA adapters. Built and tested on AMD MI308X GPUs with ROCm.
 
-The default configuration finetunes **GPT-OSS-20B** (a 20B-parameter Mixture-of-Experts LLM) with **SigLIP2-SO400M** as the vision encoder, trained on **LLaVA-Instruct-150K**. The system includes MXFP4-to-bf16 manual dequantization to work around ROCm incompatibility with MXFP4 quantized weights.
+The default configuration finetunes **GPT-OSS-20B** (a 20B-parameter Mixture-of-Experts LLM) with **SigLIP2-SO400M** as the vision encoder, trained on **LLaVA-Instruct-150K**. The system includes MXFP4-to-bf16 manual dequantization to work around ROCm incompatibility with MXFP4 quantized weights (native MXFP4 Triton kernels lack autograd backward support required for training).
 
 ## Architecture
 
@@ -17,14 +17,14 @@ Image (384x384)
 
 - **729 image tokens** (27x27 patches from 384/14) replace `<image>` placeholder token embeddings with projected vision features
 - **LoRA** applied to attention projections with separate learning rates (2e-5 for LoRA vs 2e-4 for projector)
-- **MXFP4 dequantization** handles GPT-OSS-20B's Microscaling FP4 quantized expert weights, which are incompatible with ROCm's Triton kernels
+- **MXFP4 dequantization** handles GPT-OSS-20B's Microscaling FP4 quantized expert weights, which require bf16 dequantization for training (native MXFP4 Triton kernels lack autograd backward support)
 
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `config.py` | Configuration dataclass + OptimalConfigurator for auto-tuning batch size, LoRA rank, and gradient accumulation based on GPU memory |
-| `model.py` | Core VLM architecture: MXFP4 dequantization, PseudoDeepStack feature extraction, MLP projector, LLM2VLM model class |
+| `model.py` | Core VLM architecture: MXFP4 dequantization, PseudoDeepStack feature extraction, MLP projector, LLM2VLM model class with dual stop token generation |
 | `data.py` | LLaVA-Instruct-150K dataset loader with chat template formatting, label masking, and image token expansion |
 | `train.py` | Training loop with separate optimizer param groups, cosine schedule with warmup, gradient accumulation, bf16 autocast |
 | `inference.py` | Inference from a saved training checkpoint |
@@ -147,14 +147,14 @@ CUDA_VISIBLE_DEVICES=0 python test.py \
 
 ### MXFP4 Dequantization for ROCm
 
-GPT-OSS-20B ships with MXFP4 (Microscaling FP4) quantized expert weights. The MXFP4 Triton kernels call `target_info.num_sms()` which returns `None` on AMD GPUs, making the standard loading path unusable on ROCm. This project implements manual MXFP4-to-bf16 dequantization:
+GPT-OSS-20B ships with MXFP4 (Microscaling FP4) quantized expert weights. The native MXFP4 Triton kernels work for inference on ROCm (after triton 3.6.x + `num_sms()` patching), but **do not implement autograd backward pass** — the expert MLP output has `requires_grad=False`, breaking gradient flow during training. This project implements manual MXFP4-to-bf16 dequantization:
 
 1. Loads raw `_blocks` (uint8 packed FP4) and `_scales` (E8M0) tensors
 2. Unpacks uint8 into two 4-bit nibbles, decodes E2M1 format
 3. Applies E8M0 scale factors
 4. Transposes expert weight layout (`[experts, out, in]` -> `[experts, in, out]`)
 
-The dequantized model is ~42 GB in bf16 (vs ~13 GB in MXFP4).
+The dequantized model is ~42 GB in bf16 (vs ~13 GB in MXFP4), but this is required for proper gradient flow through the MoE expert layers.
 
 ### Optimized Model Loading
 
@@ -169,6 +169,10 @@ The exported model uses meta-device instantiation and shard-by-shard GPU loading
 
 Extracts intermediate features from SigLIP2 encoder layers {8, 17, 26}, concatenates along the hidden dimension (3 x 1152 = 3456), then projects to the LLM's hidden dimension (2880) via a 2-layer MLP with GELU activation. This captures multi-scale visual features compared to using only the final layer output.
 
+### GPT-OSS Dual Stop Tokens
+
+GPT-OSS uses two distinct termination tokens: `<|end|>` (ID 200007, end-of-turn delimiter) and `<|return|>` (ID 200002, true end-of-generation). During training, intermediate assistant turns end with `<|end|>` while the final turn ends with `<|return|>`. Both tokens are set as stop IDs during generation to ensure the model stops cleanly at the first turn boundary, preventing multi-turn hallucination.
+
 ## Example Output
 
 **Image:** COCO 000000039769 (two cats on a couch)
@@ -179,11 +183,13 @@ Extracts intermediate features from SigLIP2 encoder layers {8, 17, 26}, concaten
 
 ## Known Limitations
 
+- **MXFP4 dequantization increases memory** — 20B model uses ~42 GB in bf16 vs ~13 GB in MXFP4; required for training because native MXFP4 Triton kernels lack autograd backward support
 - **Single-GPU only** — no distributed training support yet (FSDP/DeepSpeed planned)
 - **Fixed 384x384 resolution** — no dynamic resolution or tile-based processing
+- **No text/OCR recognition** — training data (LLaVA-Instruct-150K) lacks OCR tasks and 384x384 resolution is too coarse for reading small text in images
 - **No automated evaluation** — only qualitative testing; benchmarks (VQAv2, TextVQA, POPE) not yet integrated
 - **No training resumption** — must restart from scratch if interrupted
-- **MXFP4 dequantization increases memory** — 20B model uses ~42 GB in bf16 vs ~13 GB in MXFP4
+- **LoRA limited to attention layers** — expert MLP weights use batched 3D tensors in a custom module, not `nn.Linear`, so PEFT cannot wrap them
 
 ## License
 

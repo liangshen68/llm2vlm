@@ -90,6 +90,10 @@ def run_inference(
                 n = min(len(img_positions), vision_features.shape[1])
                 inputs_embeds[i, img_positions[:n]] = vision_features[i, :n]
 
+        # Stop at <|end|> (end-of-turn) or <|return|> (end-of-generation)
+        end_token_id = tokenizer.convert_tokens_to_ids("<|end|>")
+        stop_ids = [tokenizer.eos_token_id, end_token_id]
+
         output_ids = model.language_model.generate(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
@@ -98,7 +102,7 @@ def run_inference(
             top_p=top_p,
             do_sample=True,
             pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
+            eos_token_id=stop_ids,
         )
 
     response = tokenizer.decode(output_ids[0], skip_special_tokens=True)

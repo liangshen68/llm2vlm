@@ -41,7 +41,7 @@ class VLMConfig:
     lora_target_modules: list = field(
         default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj"]
     )
-    use_qlora: bool = False  # 4-bit quantization for LLM base
+    use_qlora: bool = False
 
     # Training
     num_epochs: int = 1
@@ -88,9 +88,8 @@ class OptimalConfigurator:
         """Estimate total static model memory footprint in GB."""
         # SigLIP2-SO400M: ~1.6GB in fp32, ~0.8GB in bf16
         vision_mem = 0.8
-        # GPT-OSS-20B MXFP4: ~13GB as stored (already quantized)
-        # With QLoRA 4-bit: similar. Without: loaded as-is (MXFP4)
-        llm_mem = 13.0
+        # GPT-OSS-20B: ~42GB in bf16 (dequantized from MXFP4)
+        llm_mem = 42.0
         # LoRA params: relatively small
         # r=64, 4 targets per layer, 24 layers
         # Each target: 2880*64*2 * 2 bytes (bf16) = ~720KB
@@ -100,16 +99,24 @@ class OptimalConfigurator:
         return vision_mem + llm_mem + lora_mem + projector_mem
 
     def estimate_per_sample_activation_gb(self) -> float:
-        """Estimate activation memory per sample in GB."""
-        seq_len = self.config.max_seq_length
+        """Estimate activation memory per sample in GB.
+
+        With dequantized bf16 MoE (32 experts, top-4 routing), activation
+        memory is substantial due to expert routing.
+        """
+        # Conservative estimate for bf16 dequantized model
+        seq_ratio = self.config.max_seq_length / 2048
+        # MoE activations: hidden_size * seq_len * num_active_experts * layers * 2 (fwd+bwd)
         hidden = self.config.llm_hidden_size
-        n_layers = self.config.llm_num_layers
-        # Rough estimate: each layer stores activations ~= seq_len * hidden * 2 bytes * 2 (fwd+bwd)
-        per_layer = seq_len * hidden * 2 * 2 / (1024 ** 3)
-        # MoE layers use top-4 of 32 experts, so ~4x intermediate per token
-        # but only for selected tokens
-        moe_factor = 1.5  # rough overhead
-        return per_layer * n_layers * moe_factor
+        expert_hidden = hidden * 2  # typical MoE expert expansion
+        num_active = 4  # top-4 routing
+        layers = self.config.llm_num_layers
+        bytes_per_elem = 2  # bf16
+        activation_bytes = (
+            hidden * self.config.max_seq_length * layers * bytes_per_elem * 4  # attention
+            + expert_hidden * self.config.max_seq_length * num_active * layers * bytes_per_elem * 2  # MLP
+        )
+        return activation_bytes / (1024 ** 3)
 
     def configure(self) -> VLMConfig:
         """Auto-tune config based on hardware."""
@@ -135,25 +142,19 @@ class OptimalConfigurator:
         else:
             self.config.batch_size = 1
 
-        # Gradient accumulation to reach effective batch ~128
-        target_effective = 128
+        # Gradient accumulation to reach effective batch ~32
+        target_effective = 32
         self.config.gradient_accumulation_steps = max(
             1, target_effective // self.config.batch_size
         )
 
         # LoRA config based on memory
-        if available < 30:
-            # Memory constrained — smaller LoRA
-            self.config.lora_r = 16
-            self.config.lora_alpha = 32
-            self.config.use_qlora = True
-        elif available < 80:
-            self.config.lora_r = 32
-            self.config.lora_alpha = 64
-        else:
-            # Plenty of memory
+        if available < 80:
             self.config.lora_r = 64
             self.config.lora_alpha = 128
+        else:
+            self.config.lora_r = 128
+            self.config.lora_alpha = 256
 
         # Learning rates — cosine schedule configured in train.py
         self.config.learning_rate = 2e-4

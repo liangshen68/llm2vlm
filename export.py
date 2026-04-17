@@ -145,6 +145,9 @@ def export_model(checkpoint_dir: str, output_dir: str):
         "image_token": model.config.image_token,
         "image_token_id": model.config.image_token_id,
         "max_seq_length": model.config.max_seq_length,
+        "use_multi_crop": model.config.use_multi_crop,
+        "max_crop_tiles": model.config.max_crop_tiles,
+        "tile_size": model.config.tile_size,
         "auto_map": {
             "AutoConfig": "configuration_llm2vlm.LLM2VLMConfig",
             "AutoModelForCausalLM": "modeling_llm2vlm.LLM2VLMForConditionalGeneration",
@@ -179,7 +182,10 @@ class LLM2VLMConfig(PretrainedConfig):
         text_config=None,
         image_token="<image>",
         image_token_id=None,
-        max_seq_length=2048,
+        max_seq_length=4096,
+        use_multi_crop=True,
+        max_crop_tiles=6,
+        tile_size=384,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -189,6 +195,9 @@ class LLM2VLMConfig(PretrainedConfig):
         self.image_token = image_token
         self.image_token_id = image_token_id
         self.max_seq_length = max_seq_length
+        self.use_multi_crop = use_multi_crop
+        self.max_crop_tiles = max_crop_tiles
+        self.tile_size = tile_size
 '''
     with open(os.path.join(output_dir, "configuration_llm2vlm.py"), "w") as f:
         f.write(code)
@@ -269,12 +278,28 @@ class LLM2VLMForConditionalGeneration(PreTrainedModel):
         return hook_fn
 
     def get_vision_features(self, pixel_values):
+        """Process single or multi-tile images.
+
+        Args:
+            pixel_values: [B, 3, H, W] or [B, T, 3, H, W] for multi-tile
+        """
+        if pixel_values.dim() == 5:
+            B, T = pixel_values.shape[:2]
+            flat = pixel_values.view(B * T, *pixel_values.shape[2:])
+        else:
+            B, T = pixel_values.shape[0], 1
+            flat = pixel_values
+
         self._features.clear()
         with torch.no_grad():
-            self.vision_encoder(pixel_values)
+            self.vision_encoder(flat)
         features = [self._features[idx] for idx in self.pseudo_deep_stack_layers]
-        concatenated = torch.cat(features, dim=-1)
-        return self.projector(concatenated.to(self.projector.linear1.weight.dtype))
+        concatenated = torch.cat(features, dim=-1)  # [B*T, 729, 3456]
+        projected = self.projector(concatenated.to(self.projector.linear1.weight.dtype))
+
+        if T > 1:
+            projected = projected.view(B, T * projected.shape[1], projected.shape[2])
+        return projected
 
     def forward(self, input_ids, attention_mask=None, pixel_values=None,
                 labels=None, image_token_mask=None, **kwargs):

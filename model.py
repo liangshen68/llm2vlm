@@ -143,6 +143,74 @@ def _load_gptoss_dequantized(model_path: str, device_map="auto") -> AutoModelFor
 
 
 # ---------------------------------------------------------------------------
+# Multi-crop image processing
+# ---------------------------------------------------------------------------
+
+# Candidate grids: (rows, cols) for splitting high-res images
+_CANDIDATE_GRIDS = [
+    (1, 1), (1, 2), (2, 1), (2, 2),
+    (1, 3), (3, 1), (2, 3), (3, 2),
+]
+
+
+def select_best_grid(width: int, height: int, max_tiles: int = 6, tile_size: int = 384):
+    """Pick the grid layout that best matches image aspect ratio within tile budget.
+
+    Only considers grids where the image is large enough to benefit from tiling.
+    An image smaller than 1.5x the tile size in both dimensions stays at 1x1.
+    """
+    # Don't tile small images — not enough pixels to fill multiple tiles
+    if width < tile_size * 1.5 and height < tile_size * 1.5:
+        return (1, 1)
+
+    aspect = width / max(height, 1)
+    best_grid = (1, 1)
+    best_score = (float("inf"), 0)  # (aspect_error, -num_tiles)
+    for rows, cols in _CANDIDATE_GRIDS:
+        num_tiles = rows * cols
+        if num_tiles > max_tiles:
+            continue
+        # Skip grids that upscale the image too much (target < 2x upscale)
+        if cols * tile_size > width * 2 or rows * tile_size > height * 2:
+            continue
+        grid_aspect = cols / rows
+        score = (abs(grid_aspect - aspect), -num_tiles)  # prefer more tiles on tie
+        if score < best_score:
+            best_score = score
+            best_grid = (rows, cols)
+    return best_grid
+
+
+def multi_crop_image(image, grid, tile_size: int = 384):
+    """Split image into grid tiles + one overview tile.
+
+    Args:
+        image: PIL Image
+        grid: (rows, cols)
+        tile_size: pixel size of each square tile
+
+    Returns:
+        List of PIL Images: [overview, tile_0_0, tile_0_1, ..., tile_r_c]
+    """
+    from PIL import Image as _PILImage
+    rows, cols = grid
+    # Overview: resize full image to tile_size x tile_size
+    overview = image.resize((tile_size, tile_size), _PILImage.LANCZOS)
+    if rows == 1 and cols == 1:
+        return [overview]
+    # Resize image to fill the grid
+    grid_w, grid_h = cols * tile_size, rows * tile_size
+    resized = image.resize((grid_w, grid_h), _PILImage.LANCZOS)
+    # Split into tiles
+    tiles = [overview]
+    for r in range(rows):
+        for c in range(cols):
+            box = (c * tile_size, r * tile_size, (c + 1) * tile_size, (r + 1) * tile_size)
+            tiles.append(resized.crop(box))
+    return tiles
+
+
+# ---------------------------------------------------------------------------
 # Vision components
 # ---------------------------------------------------------------------------
 
@@ -226,9 +294,10 @@ def _get_embed_layer(llm):
 class LLM2VLM(nn.Module):
     """Full VLM model combining vision encoder, projector, and LLM."""
 
-    def __init__(self, config: VLMConfig):
+    def __init__(self, config: VLMConfig, device: torch.device = None):
         super().__init__()
         self.config = config
+        self._target_device = device  # specific GPU for DDP, None for auto
 
         # Vision components
         self.image_processor = AutoImageProcessor.from_pretrained(config.vision_model)
@@ -267,6 +336,9 @@ class LLM2VLM(nn.Module):
 
     def _load_llm_standard(self, config: VLMConfig):
         """Standard loading: dequantize MXFP4 for ROCm, then apply LoRA."""
+        # Resolve device_map: use specific device for DDP, "auto" for single-GPU
+        device_map = str(self._target_device) if self._target_device is not None else "auto"
+
         if config.use_qlora:
             # QLoRA: load dequantized then re-quantize with bitsandbytes NF4
             base_model = _load_gptoss_dequantized(config.llm_model, device_map="cpu")
@@ -291,11 +363,11 @@ class LLM2VLM(nn.Module):
                     quantization_config=bnb_config,
                     torch_dtype=torch.bfloat16,
                     trust_remote_code=True,
-                    device_map="auto",
+                    device_map=device_map,
                 )
             del base_model
         else:
-            self.llm = _load_gptoss_dequantized(config.llm_model, device_map="auto")
+            self.llm = _load_gptoss_dequantized(config.llm_model, device_map=device_map)
 
         # Freeze LLM base
         for p in self.llm.parameters():
@@ -312,6 +384,14 @@ class LLM2VLM(nn.Module):
         )
         self.llm = get_peft_model(self.llm, lora_config)
         self.llm.print_trainable_parameters()
+
+        # Gradient checkpointing: recompute activations during backward to save memory.
+        # Reduces activation memory from O(layers) to O(sqrt(layers)) at ~30% compute cost.
+        if config.gradient_checkpointing:
+            self.llm.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+            print("  Gradient checkpointing enabled")
 
     def _load_llm_unsloth(self, config: VLMConfig):
         """Unsloth loading path: faster LoRA finetuning."""
@@ -346,14 +426,33 @@ class LLM2VLM(nn.Module):
         config.image_token_id = self.tokenizer.convert_tokens_to_ids(config.image_token)
 
     def get_vision_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """[B, 3, 384, 384] -> [B, 729, 2880]"""
-        vision_features = self.vision_extractor(pixel_values)
-        return self.projector(vision_features.to(self.projector.linear1.weight.dtype))
+        """Process single or multi-tile images through vision encoder + projector.
+
+        Args:
+            pixel_values: [B, 3, 384, 384] for single-tile
+                          OR [B, T, 3, 384, 384] for multi-tile (T tiles per image)
+
+        Returns:
+            [B, num_tokens, 2880] where num_tokens = T * 729
+        """
+        if pixel_values.dim() == 5:
+            # Multi-tile: [B, T, 3, 384, 384]
+            B, T = pixel_values.shape[:2]
+            flat = pixel_values.view(B * T, *pixel_values.shape[2:])
+            features = self.vision_extractor(flat)  # [B*T, 729, 3456]
+            features = features.view(B, T * features.shape[1], features.shape[2])
+        else:
+            # Single tile: [B, 3, 384, 384]
+            features = self.vision_extractor(pixel_values)  # [B, 729, 3456]
+        return self.projector(features.to(self.projector.linear1.weight.dtype))
 
     def _inject_vision(self, inputs_embeds, pixel_values, image_token_mask):
         """Replace <image> token embeddings with projected vision features."""
         if pixel_values is None or image_token_mask is None:
             return inputs_embeds
+        # Clone to avoid in-place ops on embedding weight views
+        # (required for gradient checkpointing with use_reentrant=False)
+        inputs_embeds = inputs_embeds.clone()
         vision_features = self.get_vision_features(pixel_values).to(inputs_embeds.dtype)
         for i in range(inputs_embeds.shape[0]):
             pos = image_token_mask[i].nonzero(as_tuple=True)[0]
@@ -438,6 +537,9 @@ class LLM2VLM(nn.Module):
             "use_qlora": self.config.use_qlora,
             "use_unsloth": self.config.use_unsloth,
             "max_seq_length": self.config.max_seq_length,
+            "use_multi_crop": self.config.use_multi_crop,
+            "max_crop_tiles": self.config.max_crop_tiles,
+            "tile_size": self.config.tile_size,
         }
         with open(os.path.join(save_dir, "vlm_config.json"), "w") as f:
             json.dump(config_dict, f, indent=2)
@@ -447,7 +549,12 @@ class LLM2VLM(nn.Module):
 
     @classmethod
     def load_from_checkpoint(cls, checkpoint_dir: str, device: str = "cuda") -> "LLM2VLM":
-        """Load model from a saved checkpoint."""
+        """Load model from a saved checkpoint.
+
+        Args:
+            checkpoint_dir: path to checkpoint directory
+            device: target device string (e.g. "cuda", "cuda:0", "cpu")
+        """
         with open(os.path.join(checkpoint_dir, "vlm_config.json")) as f:
             config_dict = json.load(f)
 
@@ -461,6 +568,7 @@ class LLM2VLM(nn.Module):
         model = cls.__new__(cls)
         nn.Module.__init__(model)
         model.config = config
+        model._target_device = torch.device(device) if device != "auto" else None
 
         # Vision
         model.image_processor = AutoImageProcessor.from_pretrained(config.vision_model)
@@ -493,7 +601,8 @@ class LLM2VLM(nn.Module):
             model.tokenizer.pad_token = model.tokenizer.eos_token
 
         # LLM (dequantized for ROCm)
-        model.llm = _load_gptoss_dequantized(config.llm_model, device_map="auto")
+        device_map = device if device not in ("auto",) else "auto"
+        model.llm = _load_gptoss_dequantized(config.llm_model, device_map=device_map)
         model.llm.resize_token_embeddings(len(model.tokenizer))
 
         # Load LoRA adapter

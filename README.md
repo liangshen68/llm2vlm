@@ -32,7 +32,7 @@ Image (variable resolution, up to 5 tiles of 384x384)
 | `inference.py` | Inference from a saved training checkpoint |
 | `export.py` | Export merged model to HuggingFace-ready format (sharded safetensors + custom modeling code for `trust_remote_code`) |
 | `test.py` | Test inference from exported HF-ready model; single image or batch test on all images in a folder |
-| `run/launch_train.sh` | Convenience launcher for multi-GPU training via torchrun |
+| `launch_train.sh` | Convenience launcher for multi-GPU training via torchrun |
 
 ## Requirements
 
@@ -116,22 +116,22 @@ Model and dataset paths can be overridden in `config.py`.
 python train.py
 
 # Multi-GPU (auto-detect all GPUs)
-bash run/launch_train.sh
+bash launch_train.sh
 
 # Multi-GPU (specific count)
-bash run/launch_train.sh 4
+bash launch_train.sh 4
 
 # Multi-GPU with specific GPUs
-CUDA_VISIBLE_DEVICES=0,1,2,3 bash run/launch_train.sh 4
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash launch_train.sh 4
 
 # With auto-tuned hyperparameters
-bash run/launch_train.sh 8 --optimal
+bash launch_train.sh 8 --optimal
 
 # Without OCR data
-bash run/launch_train.sh --no_ocr_data
+bash launch_train.sh --no_ocr_data
 
 # Without multi-crop (fixed 384x384)
-bash run/launch_train.sh --no_multi_crop
+bash launch_train.sh --no_multi_crop
 
 # With QLoRA (lower memory)
 python train.py --use_qlora
@@ -240,7 +240,7 @@ Enabled by default (`--gradient_checkpointing`). Trades ~30% compute overhead fo
 
 ### Multi-GPU DDP Training
 
-Supports 1-8 GPUs via PyTorch DistributedDataParallel with NCCL backend (RCCL on ROCm). Each GPU holds a full model copy and processes different data. Gradient accumulation is automatically scaled down to maintain the same effective batch size. Launch via `bash run/launch_train.sh [N]` or `torchrun --nproc_per_node=N train.py`.
+Supports 1-8 GPUs via PyTorch DistributedDataParallel with NCCL backend (RCCL on ROCm). Each GPU holds a full model copy and processes different data. Gradient accumulation is automatically scaled down to maintain the same effective batch size. Launch via `bash launch_train.sh [N]` or `torchrun --nproc_per_node=N train.py`.
 
 ### GPT-OSS Dual Stop Tokens
 

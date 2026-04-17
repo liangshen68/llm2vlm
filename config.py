@@ -43,6 +43,23 @@ class VLMConfig:
     )
     use_qlora: bool = False
 
+    # Multi-crop vision
+    use_multi_crop: bool = True
+    max_crop_tiles: int = 4  # max grid tiles (excluding overview); 4+1=5 tiles, 3645 tokens
+    tile_size: int = 384
+
+    # OCR datasets (from lmms-lab/LLaVA-OneVision-Data)
+    use_ocr_data: bool = True
+    ocr_datasets: list = field(default_factory=lambda: [
+        "textocr(gpt4v)",
+        "llavar_gpt4_20k",
+        "st_vqa(cauldron,llava_format)",
+        "textcaps",
+        "chartqa(cauldron,llava_format)",
+        "infographic_vqa_llava_format",
+        "sroie",
+    ])
+
     # Training
     num_epochs: int = 1
     batch_size: int = 4
@@ -52,8 +69,9 @@ class VLMConfig:
     weight_decay: float = 0.01
     warmup_ratio: float = 0.03
     max_grad_norm: float = 1.0
-    max_seq_length: int = 2048
+    max_seq_length: int = 4096
     bf16: bool = True
+    gradient_checkpointing: bool = True
 
     # Checkpointing
     save_steps: int = 500
@@ -101,21 +119,25 @@ class OptimalConfigurator:
     def estimate_per_sample_activation_gb(self) -> float:
         """Estimate activation memory per sample in GB.
 
-        With dequantized bf16 MoE (32 experts, top-4 routing), activation
-        memory is substantial due to expert routing.
+        With gradient checkpointing enabled (default), only ~sqrt(layers)
+        checkpoints are stored instead of all layer activations.
         """
-        # Conservative estimate for bf16 dequantized model
-        seq_ratio = self.config.max_seq_length / 2048
-        # MoE activations: hidden_size * seq_len * num_active_experts * layers * 2 (fwd+bwd)
         hidden = self.config.llm_hidden_size
         expert_hidden = hidden * 2  # typical MoE expert expansion
         num_active = 4  # top-4 routing
         layers = self.config.llm_num_layers
         bytes_per_elem = 2  # bf16
+
         activation_bytes = (
             hidden * self.config.max_seq_length * layers * bytes_per_elem * 4  # attention
             + expert_hidden * self.config.max_seq_length * num_active * layers * bytes_per_elem * 2  # MLP
         )
+
+        if self.config.gradient_checkpointing:
+            # Gradient checkpointing stores only checkpoint boundaries (~sqrt(layers))
+            # plus recomputes during backward — roughly 3-5x memory reduction
+            activation_bytes //= 4
+
         return activation_bytes / (1024 ** 3)
 
     def configure(self) -> VLMConfig:
@@ -196,9 +218,18 @@ def parse_args() -> VLMConfig:
     parser.add_argument("--save_steps", type=int, default=VLMConfig.save_steps)
     parser.add_argument("--logging_steps", type=int, default=VLMConfig.logging_steps)
 
+    # Multi-crop / OCR
+    parser.add_argument("--use_multi_crop", action="store_true", default=True)
+    parser.add_argument("--no_multi_crop", dest="use_multi_crop", action="store_false")
+    parser.add_argument("--max_crop_tiles", type=int, default=VLMConfig.max_crop_tiles)
+    parser.add_argument("--use_ocr_data", action="store_true", default=True)
+    parser.add_argument("--no_ocr_data", dest="use_ocr_data", action="store_false")
+
     # Features
     parser.add_argument("--use_unsloth", action="store_true")
     parser.add_argument("--optimal", action="store_true")
+    parser.add_argument("--gradient_checkpointing", action="store_true", default=True)
+    parser.add_argument("--no_gradient_checkpointing", dest="gradient_checkpointing", action="store_false")
 
     # Inference / export
     parser.add_argument("--checkpoint", type=str, default=None)

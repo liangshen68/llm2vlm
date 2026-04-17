@@ -7,26 +7,38 @@ import torch
 from PIL import Image
 
 from config import VLMConfig
-from model import LLM2VLM
+from model import LLM2VLM, select_best_grid, multi_crop_image
+from data import TOKENS_PER_TILE
 
 
 IMAGE_TOKEN = "<image>"
-NUM_IMAGE_TOKENS = 729
 
 
 def prepare_input(model: LLM2VLM, image_path: str, prompt: str, device: torch.device):
-    """Prepare image and text inputs for generation."""
-    # Process image
+    """Prepare image and text inputs for generation with multi-crop support."""
     image = Image.open(image_path).convert("RGB")
-    pixel_values = model.image_processor(images=image, return_tensors="pt")["pixel_values"]
+    config = model.config
+
+    # Multi-crop processing
+    if config.use_multi_crop:
+        w, h = image.size
+        grid = select_best_grid(w, h, max_tiles=config.max_crop_tiles,
+                                tile_size=config.tile_size)
+        tiles = multi_crop_image(image, grid, tile_size=config.tile_size)
+    else:
+        tiles = [image]
+
+    processed = []
+    for tile in tiles:
+        pv = model.image_processor(images=tile, return_tensors="pt")["pixel_values"][0]
+        processed.append(pv)
+    pixel_values = torch.stack(processed).unsqueeze(0)  # [1, T, 3, 384, 384]
     pixel_values = pixel_values.to(device, dtype=torch.bfloat16)
 
-    # Build prompt with image tokens and chat template
-    # Insert image token placeholders into the user message
-    image_placeholder = IMAGE_TOKEN * NUM_IMAGE_TOKENS
+    num_image_tokens = len(tiles) * TOKENS_PER_TILE
+    image_placeholder = IMAGE_TOKEN * num_image_tokens
     user_content = f"{image_placeholder}\n{prompt}"
 
-    # Format as GPT-OSS chat
     chat_text = (
         f"<|start|>system<|message|>You are a helpful vision-language assistant.<|end|>"
         f"<|start|>user<|message|>{user_content}<|end|>"
@@ -37,7 +49,7 @@ def prepare_input(model: LLM2VLM, image_path: str, prompt: str, device: torch.de
     input_ids = input_ids.to(device)
 
     attention_mask = torch.ones_like(input_ids)
-    image_token_mask = (input_ids == model.config.image_token_id)
+    image_token_mask = (input_ids == config.image_token_id)
 
     return pixel_values, input_ids, attention_mask, image_token_mask
 
